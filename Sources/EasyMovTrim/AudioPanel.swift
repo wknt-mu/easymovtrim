@@ -93,14 +93,15 @@ struct LevelMeterView: View {
     }
 
     var body: some View {
-        VStack(spacing: 4) {
+        // Leading-aligned so the clip indicator and labels sit on the bars, not on bars + scale.
+        VStack(alignment: .leading, spacing: 4) {
             // Clip indicator
             Button {
                 meter.resetClip()
             } label: {
                 RoundedRectangle(cornerRadius: 2)
                     .fill(meter.clipped ? Color.red : Color.red.opacity(0.18))
-                    .frame(width: CGFloat(meter.levels.count) * 13, height: 8)
+                    .frame(width: CGFloat(meter.levels.count) * 13 - 3, height: 8)
             }
             .buttonStyle(.plain)
             .help("クリップ表示（クリックでリセット）")
