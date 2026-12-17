@@ -4,7 +4,7 @@
 #   EasyMovTrim-<ver>-windows.zip            portable version
 #   EasyMovTrim-<ver>-windows-setup.exe      installer (if Inno Setup 6 is installed)
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "",   # default: the version in Resources/Info.plist
     [string]$FfmpegZipUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-8.1.zip",
     [string]$Python = "python"
 )
@@ -12,6 +12,12 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"   # progress bars make downloads/unzips very slow
 Set-Location $PSScriptRoot
 $dist = Join-Path (Resolve-Path "..") "dist"
+if (-not $Version) {
+    $plist = Get-Content "..\Resources\Info.plist" -Raw -Encoding utf8
+    if ($plist -notmatch "CFBundleShortVersionString</key>\s*<string>([^<]+)") { throw "version not found in Info.plist" }
+    $Version = $Matches[1]
+}
+Write-Host "building version $Version"
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
 # 1) Python environment
@@ -36,15 +42,20 @@ if (-not (Test-Path "ffmpeg_bin\ffmpeg.exe")) {
 }
 
 # Stamp the version into the app and the exe properties
-(Get-Content easymovtrim_win\__init__.py -Raw) -replace 'APP_VERSION = "[^"]*"', "APP_VERSION = `"$Version`"" |
+(Get-Content easymovtrim_win\__init__.py -Raw -Encoding utf8) -replace 'APP_VERSION = "[^"]*"', "APP_VERSION = `"$Version`"" |
     Set-Content easymovtrim_win\__init__.py -Encoding utf8
 $parts = ($Version.Split(".") + @("0", "0", "0"))[0..3] -join ", "
-(Get-Content version_info.txt -Raw) -replace "1\.0\.0", $Version -replace "\(1, 0, 0, 0\)", "($parts)" |
+(Get-Content version_info.txt -Raw -Encoding utf8) -replace "(?<='(File|Product)Version', ')[^']*", $Version `
+    -replace "(?<=(filevers|prodvers)=\()[^)]*", $parts |
     Set-Content version_info.txt -Encoding utf8
 
 # 3) PyInstaller
 & $py -m PyInstaller --noconfirm EasyMovTrim.spec
 Copy-Item README_WINDOWS.txt "dist\EasyMovTrim\README.txt" -Force
+
+$built = (Get-Item "dist\EasyMovTrim\EasyMovTrim.exe").VersionInfo.ProductVersion
+if ($built -ne $Version) { throw "exe version is '$built', expected '$Version'" }
+Write-Host "exe version $built"
 
 # 4) Smoke test: export a generated clip headlessly
 $test = "build\smoke"

@@ -2,7 +2,7 @@ name: Build packages
 
 # Builds the macOS DMG and the Windows installer/zip.
 # - Manual run: Actions tab -> "Build packages" -> Run workflow
-# - Release:    push a tag like v1.0.0 -> files are attached to a GitHub Release
+# - Release:    push a tag matching the version in Resources/Info.plist, like v1.1.0 -> files are attached to a GitHub Release
 on:
   workflow_dispatch:
   push:
@@ -12,7 +12,21 @@ permissions:
   contents: write
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag matches Info.plist
+        run: |
+          V=$(python3 -c "import plistlib; print(plistlib.load(open('Resources/Info.plist', 'rb'))['CFBundleShortVersionString'])")
+          echo "version $V"
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" != "v$V" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $V in Resources/Info.plist"
+            exit 1
+          fi
+
   mac:
+    needs: version
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -59,6 +73,7 @@ jobs:
             dist/*-source.tar.xz
 
   windows:
+    needs: version
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -76,9 +91,7 @@ jobs:
       - name: Build
         shell: pwsh
         run: |
-          $version = "1.0.0"
-          if ("${{ github.ref_type }}" -eq "tag") { $version = "${{ github.ref_name }}".TrimStart("v") }
-          windows\build_windows.ps1 -Version $version
+          windows\build_windows.ps1
 
       - uses: actions/upload-artifact@v4
         with:

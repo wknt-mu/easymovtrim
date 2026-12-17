@@ -48,18 +48,18 @@
 
 1. GitHub にリポジトリを作り、このフォルダを push します
 2. **手動で作る:** GitHub の「Actions」→「Build packages」→「Run workflow」。完了後、実行結果のページの Artifacts から DMG と Windows 版をダウンロードできます
-3. **リリースとして公開する:** バージョンのタグを push すると、GitHub Releases に DMG・インストーラー・ZIP が添付されます
+3. **リリースとして公開する:** `Resources/Info.plist` のバージョンを上げてコミットし、同じ番号のタグを push すると、GitHub Releases に DMG・インストーラー・ZIP が添付されます
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.1.0
+git push origin v1.1.0
 ```
 
 ### Mac で手元で作る
 
 ```bash
 scripts/build_ffmpeg_mac.sh   # 初回のみ。ffmpeg 8.0.1 をソースから LGPL 版でビルド（数分）
-scripts/package_mac.sh        # dist/EasyMovTrim-1.0.0-mac.dmg ができる
+scripts/package_mac.sh        # dist/EasyMovTrim-1.1.0-mac.dmg ができる
 ```
 
 Apple の Developer ID で署名していないため、受け取った人は初回だけ「システム設定 → プライバシーとセキュリティ → このまま開く」で許可が必要です（手順書を DMG に同梱しています）。Developer ID を持っている場合は `SIGN_IDENTITY="Developer ID Application: ..."` を付けてビルドし、`xcrun notarytool` で公証すると警告なしで開けるようになります。
@@ -69,7 +69,7 @@ Apple の Developer ID で署名していないため、受け取った人は初
 Python 3.12（64bit）と、必要なら Inno Setup 6 を入れた Windows で:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File windows\build_windows.ps1 -Version 1.0.0
+powershell -ExecutionPolicy Bypass -File windows\build_windows.ps1
 ```
 
 `dist\` に ZIP 版とインストーラーができます。

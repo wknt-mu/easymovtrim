@@ -1,8 +1,8 @@
 ; Inno Setup script: builds EasyMovTrim-<version>-windows-setup.exe
-; iscc /DAppVersion=1.0.0 windows\installer.iss   (run after PyInstaller)
+; iscc /DAppVersion=1.1.0 windows\installer.iss   (run after PyInstaller)
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 
 [Setup]
