@@ -80,8 +80,62 @@ struct TransportBar: View {
     }
 }
 
+// MARK: - Range playback bar
+
+/// A second playback bar covering only the trim range. Shown while range playback is active.
+struct RangePlaybackBar: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: model.togglePlay) {
+                Image(systemName: model.isPlaying ? "pause.fill" : "play.fill").frame(width: 18, height: 18)
+            }
+            .buttonStyle(.borderless)
+            .help("範囲の再生 / 一時停止 (Space)")
+
+            Text("範囲")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.yellow)
+            Text(TimeFormat.timecode(model.currentTime - model.inPoint))
+                .font(.system(size: 12, design: .monospaced))
+
+            GeometryReader { geo in
+                let w = max(geo.size.width, 1)
+                let x = w * CGFloat(model.rangeFraction)
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.secondary.opacity(0.3)).frame(height: 6)
+                    Capsule().fill(Color.yellow).frame(width: x, height: 6)
+                    Circle().fill(Color.white).frame(width: 14, height: 14).shadow(radius: 1)
+                        .offset(x: (x - 7).clamped(0, max(0, w - 14)))
+                }
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).onChanged { v in
+                    model.seekInRange(fraction: Double(v.location.x / w))
+                })
+            }
+            .frame(height: 20)
+            .accessibilityLabel("範囲の再生位置")
+
+            Text(TimeFormat.timecode(model.rangeDuration))
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(.secondary)
+
+            Button { model.exitRangeMode() } label: { Image(systemName: "xmark") }
+                .buttonStyle(.borderless)
+                .help("範囲再生を終えて、全体の再生に戻る")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.yellow.opacity(0.1)))
+        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.yellow.opacity(0.45), lineWidth: 1))
+    }
+}
+
 // MARK: - Timeline with thumbnails and trim handles
 
+/// Draws only the visible window (`visibleStart` ... + `visibleSpan`) of the video.
 struct TimelineStrip: View {
     @EnvironmentObject var model: AppModel
     @State private var dragTarget: DragTarget?
@@ -98,51 +152,48 @@ struct TimelineStrip: View {
             let xIn = x(model.inPoint, width)
             let xOut = x(model.outPoint, width)
             let xNow = x(model.currentTime, width)
+            let dimLeft = xIn.clamped(0, width)
+            let dimRight = xOut.clamped(0, width)
 
             ZStack(alignment: .topLeading) {
-                TimeRuler(duration: model.duration)
+                TimeRuler(start: model.visibleStart, span: model.visibleSpan, duration: model.duration)
                     .frame(width: width, height: rulerHeight)
 
-                // Thumbnails
-                ThumbnailStrip(images: model.thumbnails, height: stripHeight)
+                ThumbnailStrip(height: stripHeight)
                     .frame(width: width, height: stripHeight)
                     .clipShape(RoundedRectangle(cornerRadius: 4))
                     .offset(y: rulerHeight)
 
                 // Dim outside the range
                 Rectangle().fill(Color.black.opacity(0.62))
-                    .frame(width: max(0, xIn), height: stripHeight)
+                    .frame(width: dimLeft, height: stripHeight)
                     .offset(y: rulerHeight)
                 Rectangle().fill(Color.black.opacity(0.62))
-                    .frame(width: max(0, width - xOut), height: stripHeight)
-                    .offset(x: xOut, y: rulerHeight)
+                    .frame(width: width - dimRight, height: stripHeight)
+                    .offset(x: dimRight, y: rulerHeight)
 
-                // Range frame
-                Rectangle()
-                    .strokeBorder(Color.yellow, lineWidth: 3)
-                    .frame(width: max(handleWidth * 2, xOut - xIn), height: stripHeight)
-                    .offset(x: xIn, y: rulerHeight)
-
-                handle(left: true)
-                    .offset(x: xIn, y: rulerHeight)
-                handle(left: false)
-                    .offset(x: xOut - handleWidth, y: rulerHeight)
+                rangeFrame(xIn: xIn, xOut: xOut, width: width)
+                    .offset(y: rulerHeight)
 
                 // Playhead
-                ZStack(alignment: .top) {
-                    Rectangle().fill(Color.red).frame(width: 2, height: rulerHeight + stripHeight + 4)
-                    Triangle().fill(Color.red).frame(width: 11, height: 8)
+                if xNow >= -1 && xNow <= width + 1 {
+                    ZStack(alignment: .top) {
+                        Rectangle().fill(Color.red).frame(width: 2, height: rulerHeight + stripHeight + 4)
+                        Triangle().fill(Color.red).frame(width: 11, height: 8)
+                    }
+                    .frame(width: 11)
+                    .offset(x: xNow - 5.5)
+                    .allowsHitTesting(false)
                 }
-                .frame(width: 11)
-                .offset(x: xNow - 5.5)
-                .allowsHitTesting(false)
             }
+            .background(TimelineScrollCatcher(model: model))
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         guard model.duration > 0 else { return }
                         if dragTarget == nil {
+                            model.commitPendingEdits()
                             dragTarget = pickTarget(at: value.startLocation, width: width, xIn: xIn, xOut: xOut)
                         }
                         let t = time(at: value.location.x, width)
@@ -154,7 +205,7 @@ struct TimelineStrip: View {
                             model.setOut(t)
                             model.seek(to: model.outPoint)
                         default:
-                            model.seek(to: t)
+                            model.scrub(to: t)
                         }
                     }
                     .onEnded { _ in dragTarget = nil }
@@ -162,6 +213,29 @@ struct TimelineStrip: View {
         }
         .frame(height: rulerHeight + stripHeight + 4)
         .disabled(model.asset == nil)
+    }
+
+    /// Yellow frame and handles; edges outside the visible window are left open.
+    @ViewBuilder
+    private func rangeFrame(xIn: CGFloat, xOut: CGFloat, width: CGFloat) -> some View {
+        let left = xIn.clamped(0, width)
+        let right = xOut.clamped(0, width)
+        ZStack(alignment: .topLeading) {
+            if right > left {
+                VStack(spacing: 0) {
+                    Rectangle().fill(Color.yellow).frame(height: 3)
+                    Spacer(minLength: 0)
+                    Rectangle().fill(Color.yellow).frame(height: 3)
+                }
+                .frame(width: right - left, height: stripHeight)
+                .offset(x: left)
+            }
+            if xIn >= -0.5 && xIn <= width { handle(left: true).offset(x: min(xIn, width - handleWidth)) }
+            if xOut >= 0 && xOut <= width + 0.5 { handle(left: false).offset(x: max(0, xOut - handleWidth)) }
+        }
+        .frame(width: width, height: stripHeight, alignment: .topLeading)
+        .clipped()
+        .allowsHitTesting(false)
     }
 
     private func handle(left: Bool) -> some View {
@@ -190,55 +264,218 @@ struct TimelineStrip: View {
     }
 
     private func x(_ t: Double, _ width: CGFloat) -> CGFloat {
-        guard model.duration > 0 else { return 0 }
-        return CGFloat(t / model.duration) * width
+        guard model.visibleSpan > 0 else { return 0 }
+        return CGFloat((t - model.visibleStart) / model.visibleSpan) * width
     }
 
+    /// Positions slightly past an edge map outside the window, which scrolls the timeline while dragging.
     private func time(at x: CGFloat, _ width: CGFloat) -> Double {
         guard width > 0 else { return 0 }
-        return (Double(x / width) * model.duration).clamped(0, model.duration)
+        let fraction = Double(x / width).clamped(-0.02, 1.02)
+        return (model.visibleStart + fraction * model.visibleSpan).clamped(0, model.duration)
     }
 }
 
-/// Shows frames at their own aspect ratio, sampling as many as fit the width.
+/// Frames at their own aspect ratio on a time grid, so they scroll together with the ruler.
 struct ThumbnailStrip: View {
-    let images: [NSImage]
+    @EnvironmentObject var model: AppModel
     let height: CGFloat
+
+    private struct Cell { let time: Double; let x: CGFloat }
+    private struct Layout { var cells: [Cell] = []; var width: CGFloat = 1; var duration: Double = 0 }
 
     var body: some View {
         GeometryReader { geo in
-            let picks = sample(width: geo.size.width)
-            let cell = geo.size.width / CGFloat(max(picks.count, 1))
-            ZStack(alignment: .leading) {
-                Rectangle().fill(Color.black.opacity(0.85))
-                HStack(spacing: 0) {
-                    ForEach(Array(picks.enumerated()), id: \.offset) { _, image in
-                        Image(nsImage: image)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: cell, height: height)
-                            .clipped()
+            let layout = makeLayout(width: geo.size.width)
+            Canvas { ctx, size in
+                ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.black.opacity(0.85)))
+                for cell in layout.cells {
+                    guard let image = nearest(to: cell.time) else { continue }
+                    let rect = CGRect(x: cell.x, y: 0, width: layout.width + 0.5, height: size.height)
+                    let scale = max(rect.width / max(image.size.width, 1), rect.height / max(image.size.height, 1))
+                    let drawn = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+                    ctx.drawLayer { layer in
+                        layer.clip(to: Path(rect))
+                        layer.draw(Image(nsImage: image), in: CGRect(
+                            x: rect.midX - drawn.width / 2, y: rect.midY - drawn.height / 2,
+                            width: drawn.width, height: drawn.height))
                     }
                 }
             }
+            .onChange(of: model.visibleStart) { _, _ in requestDetail(layout) }
+            .onChange(of: model.visibleSpan) { _, _ in requestDetail(layout) }
         }
     }
 
-    private func sample(width: CGFloat) -> [NSImage] {
-        guard let first = images.first else { return [] }
-        let imageHeight: CGFloat = max(first.size.height, 1)
-        let aspect: CGFloat = max(0.3, first.size.width / imageHeight)
-        let cellWidth: CGFloat = height * aspect
-        let visible: Int = max(1, Int((width / cellWidth).rounded(.up)))
-        let count: Int = images.count
-        var result: [NSImage] = []
-        result.reserveCapacity(visible)
-        for i in 0..<visible {
-            let position: Double = (Double(i) + 0.5) / Double(visible)
-            let idx: Int = min(count - 1, Int(position * Double(count)))
-            result.append(images[idx])
+    private func requestDetail(_ layout: Layout) {
+        guard model.isZoomed else { return }
+        model.requestDetailThumbnails(cellTimes: layout.cells.map(\.time), cellDuration: layout.duration)
+    }
+
+    private func makeLayout(width: CGFloat) -> Layout {
+        guard model.visibleSpan > 0, width > 0, let first = model.thumbnails.first?.image else { return Layout() }
+        let aspect: CGFloat = max(0.3, first.size.width / max(first.size.height, 1))
+        let wholeWidth: Double = Double(width) * model.zoom
+        let count: Double = max(1, (wholeWidth / Double(height * aspect)).rounded(.up))
+        let cellDuration: Double = model.duration / count
+        let cellWidth: CGFloat = CGFloat(wholeWidth / count)
+        let firstIndex = Int(model.visibleStart / cellDuration)
+        let lastIndex = min(Int(count) - 1, Int((model.visibleStart + model.visibleSpan) / cellDuration))
+        var layout = Layout(cells: [], width: cellWidth, duration: cellDuration)
+        guard lastIndex >= firstIndex else { return layout }
+        for i in firstIndex...lastIndex {
+            let start: Double = Double(i) * cellDuration
+            let x: Double = (start - model.visibleStart) / model.visibleSpan * Double(width)
+            layout.cells.append(Cell(time: start + cellDuration / 2, x: CGFloat(x)))
         }
-        return result
+        return layout
+    }
+
+    private func nearest(to time: Double) -> NSImage? {
+        let all = model.thumbnails
+        guard !all.isEmpty else { return nil }
+        var lo = 0, hi = all.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if all[mid].time < time { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == 0 { return all[0].image }
+        if lo == all.count { return all[lo - 1].image }
+        return time - all[lo - 1].time <= all[lo].time - time ? all[lo - 1].image : all[lo].image
+    }
+}
+
+/// Trackpad / wheel over the timeline: scroll to pan, pinch or ⌘ + scroll to zoom at the pointer.
+struct TimelineScrollCatcher: NSViewRepresentable {
+    let model: AppModel
+
+    func makeNSView(context: Context) -> CatcherView { CatcherView(model: model) }
+    func updateNSView(_ nsView: CatcherView, context: Context) {}
+
+    final class CatcherView: NSView {
+        private let model: AppModel
+        private var monitor: Any?
+
+        init(model: AppModel) {
+            self.model = model
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { fatalError("not used") }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .magnify]) { [weak self] event in
+                guard let self else { return event }
+                return self.consume(event) ? nil : event
+            }
+        }
+
+        deinit {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+        }
+
+        private func consume(_ event: NSEvent) -> Bool {
+            guard event.window === window, model.duration > 0, !model.isBusy, bounds.width > 0 else { return false }
+            let point = convert(event.locationInWindow, from: nil)
+            guard bounds.contains(point) else { return false }
+            let anchor = model.visibleStart + Double(point.x / bounds.width) * model.visibleSpan
+            if event.type == .magnify {
+                model.zoomTimeline(by: max(0.2, 1 + Double(event.magnification)), anchor: anchor)
+                return true
+            }
+            let precise = event.hasPreciseScrollingDeltas
+            if event.modifierFlags.contains(.command) {
+                let delta = Double(event.scrollingDeltaY) * (precise ? 0.01 : 0.1)
+                model.zoomTimeline(by: exp(delta), anchor: anchor)
+                return true
+            }
+            let dx = event.scrollingDeltaX, dy = event.scrollingDeltaY
+            let delta = Double(abs(dx) >= abs(dy) ? dx : dy) * (precise ? 1 : 12)
+            model.scrollTimeline(to: model.visibleStart - delta / Double(bounds.width) * model.visibleSpan)
+            return true
+        }
+    }
+}
+
+/// Overview scroll bar plus zoom controls under the timeline.
+struct TimelineZoomBar: View {
+    @EnvironmentObject var model: AppModel
+    @State private var dragOrigin: Double?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            overview
+            Button { model.zoomTimeline(by: 1 / 1.5) } label: { Image(systemName: "minus.magnifyingglass") }
+                .help("タイムラインを縮小 (⌘−)")
+                .disabled(!model.isZoomed)
+            Slider(value: Binding(get: { model.zoomPosition }, set: { model.setZoomPosition($0) }), in: 0...1)
+                .frame(width: 110)
+                .controlSize(.small)
+                .help("タイムラインの拡大率（ピンチ、⌘ + スクロールでも変更できます）")
+                .accessibilityLabel("タイムラインの拡大率")
+            Button { model.zoomTimeline(by: 1.5) } label: { Image(systemName: "plus.magnifyingglass") }
+                .help("タイムラインを拡大 (⌘+)")
+            Text(zoomText)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .frame(width: 46, alignment: .trailing)
+            Button("全体") { model.showWholeTimeline() }
+                .help("動画全体を表示 (⌘0)")
+            Button("範囲") { model.zoomToRange() }
+                .help("トリム範囲に合わせて拡大 (⌘9)")
+        }
+        .buttonStyle(.borderless)
+        .font(.system(size: 12))
+        .disabled(model.asset == nil)
+    }
+
+    private var zoomText: String {
+        model.zoom < 9.95 ? String(format: "%.1f×", model.zoom) : String(format: "%.0f×", model.zoom)
+    }
+
+    private var overview: some View {
+        GeometryReader { geo in
+            let w = max(geo.size.width, 1)
+            let total = max(model.duration, 0.001)
+            let thumb = max(16, w * CGFloat(model.visibleSpan / total))
+            let travel = max(0, w - thumb)
+            let hidden = max(total - model.visibleSpan, 0)
+            let x = hidden > 0.0001 ? travel * CGFloat(model.visibleStart / hidden) : 0
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.secondary.opacity(0.18))
+                Rectangle().fill(Color.yellow.opacity(0.35))
+                    .frame(width: w * CGFloat(model.rangeDuration / total))
+                    .offset(x: w * CGFloat(model.inPoint / total))
+                Capsule().fill(Color.secondary.opacity(model.isZoomed ? 0.75 : 0.25))
+                    .frame(width: thumb)
+                    .offset(x: x)
+            }
+            .clipShape(Capsule())
+            .frame(height: 8)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { v in
+                        guard travel > 0 else { return }
+                        if dragOrigin == nil {
+                            let onThumb = v.startLocation.x >= x && v.startLocation.x <= x + thumb
+                            if !onThumb {
+                                model.scrollTimeline(to: Double((v.startLocation.x - thumb / 2) / travel) * hidden)
+                            }
+                            dragOrigin = model.visibleStart
+                        }
+                        model.scrollTimeline(to: (dragOrigin ?? 0) + Double(v.translation.width / travel) * hidden)
+                    }
+                    .onEnded { _ in dragOrigin = nil }
+            )
+        }
+        .frame(height: 16)
+        .help("ドラッグで表示位置を移動")
     }
 }
 
@@ -254,33 +491,38 @@ struct Triangle: Shape {
 }
 
 struct TimeRuler: View {
+    let start: Double
+    let span: Double
     let duration: Double
 
     var body: some View {
         Canvas { ctx, size in
-            guard duration > 0, size.width > 0 else { return }
-            let pps = size.width / duration
-            let steps: [Double] = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200]
-            let major = steps.first { $0 * pps >= 70 } ?? 7200
+            guard duration > 0, span > 0, size.width > 0 else { return }
+            let pps = size.width / span
+            let steps: [Double] = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200]
+            let major = steps.first { $0 * pps >= 78 } ?? 7200
             let minor = major / 5
-            var i = 0
+            let decimals = major < 0.1 ? 2 : (major < 1 ? 1 : 0)
+            // Begin one label early so a label cut off by the left edge still shows.
+            var i = max(0, Int(start / major) * 5 - 5)
             while true {
                 let t = Double(i) * minor
-                if t > duration + 0.0001 { break }
-                let x = t * pps
+                if t > min(duration, start + span) + 0.0001 { break }
+                let x = (t - start) * pps
                 let isMajor = i % 5 == 0
                 var path = Path()
                 path.move(to: CGPoint(x: x, y: size.height - (isMajor ? 8 : 4)))
                 path.addLine(to: CGPoint(x: x, y: size.height))
                 ctx.stroke(path, with: .color(.secondary.opacity(isMajor ? 0.9 : 0.5)), lineWidth: 1)
                 if isMajor {
-                    let label = TimeFormat.short(t, fractional: major < 1)
+                    let label = TimeFormat.short(t, decimals: decimals)
                     ctx.draw(Text(label).font(.system(size: 9, design: .monospaced)).foregroundColor(.secondary),
                              at: CGPoint(x: x + 3, y: 0), anchor: .topLeading)
                 }
                 i += 1
             }
         }
+        .clipped()
     }
 }
 
@@ -294,57 +536,109 @@ struct TrimControls: View {
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
                 GridRow {
                     Text("開始").foregroundStyle(.secondary)
-                    SecondsField(
-                        value: Binding(get: { model.inPoint }, set: { model.setIn($0) }),
-                        step: model.frameDuration)
-                    Text(TimeFormat.timecode(model.inPoint))
+                    TimecodeField(
+                        key: "in", value: model.inPoint, step: model.frameDuration) { model.setIn($0) }
+                    Text(String(format: "%.3f 秒", model.inPoint))
                         .font(.system(.body, design: .monospaced))
+                        .frame(width: 96, alignment: .trailing)
                         .foregroundStyle(.secondary)
                     Button("現在位置を開始に (I)") { model.setInToCurrent() }
                 }
                 GridRow {
                     Text("終了").foregroundStyle(.secondary)
-                    SecondsField(
-                        value: Binding(get: { model.outPoint }, set: { model.setOut($0) }),
-                        step: model.frameDuration)
-                    Text(TimeFormat.timecode(model.outPoint))
+                    TimecodeField(
+                        key: "out", value: model.outPoint, step: model.frameDuration) { model.setOut($0) }
+                    Text(String(format: "%.3f 秒", model.outPoint))
                         .font(.system(.body, design: .monospaced))
+                        .frame(width: 96, alignment: .trailing)
                         .foregroundStyle(.secondary)
                     Button("現在位置を終了に (O)") { model.setOutToCurrent() }
                 }
                 GridRow {
                     Text("長さ").foregroundStyle(.secondary)
-                    Text(String(format: "%.3f 秒", model.rangeDuration))
-                        .font(.system(.body, design: .monospaced))
                     Text(TimeFormat.timecode(model.rangeDuration))
                         .font(.system(.body, design: .monospaced))
+                        .padding(.leading, 8)
+                    Text(String(format: "%.3f 秒", model.rangeDuration))
+                        .font(.system(.body, design: .monospaced))
+                        .frame(width: 96, alignment: .trailing)
                         .foregroundStyle(.secondary)
                     Button("範囲をリセット") { model.resetRange() }
                 }
             }
             .padding(6)
         } label: {
-            Label("トリム範囲（秒）", systemImage: "scissors")
+            Label("トリム範囲（時:分:秒）", systemImage: "scissors")
         }
         .disabled(model.asset == nil)
     }
 }
 
-struct SecondsField: View {
-    @Binding var value: Double
-    var step: Double
+/// Time entry as HH:MM:SS.mmm. Also accepts "1:23.5", "83.5" or "1h2m3s".
+struct TimecodeField: View {
+    @EnvironmentObject var model: AppModel
+    let key: String
+    let value: Double
+    let step: Double
+    let onCommit: (Double) -> Void
+
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    private var isEdited: Bool { text != TimeFormat.timecode(value) }
+    private var isInvalid: Bool { focused && TimeFormat.parse(text) == nil }
 
     var body: some View {
         HStack(spacing: 2) {
-            TextField("", value: $value, format: .number.precision(.fractionLength(3)).grouping(.never))
+            TextField("00:00:00.000", text: $text)
                 .textFieldStyle(.roundedBorder)
                 .multilineTextAlignment(.trailing)
                 .font(.system(.body, design: .monospaced))
-                .frame(width: 96)
-            Stepper("", onIncrement: { value += step }, onDecrement: { value -= step })
+                .foregroundStyle(isInvalid ? Color.red : Color.primary)
+                .frame(width: 124)
+                .focused($focused)
+                .onSubmit {
+                    commit()
+                    focused = false   // so Space, I, O and the arrow keys work again
+                }
+                .onExitCommand {
+                    revert()
+                    focused = false
+                }
+                .help("時:分:秒 で入力します（例 1:23.5 / 83.5 / 1h2m3s）。Enter で確定、Esc で取り消し")
+            Stepper("", onIncrement: { nudge(1) }, onDecrement: { nudge(-1) })
                 .labelsHidden()
                 .help("1 フレームずつ調整")
-            Text("秒").foregroundStyle(.secondary)
         }
+        .onAppear(perform: revert)
+        .onChange(of: value) { _, _ in revert() }
+        .onChange(of: text) { _, _ in
+            model.setPendingEdit(key, focused && isEdited ? commit : nil)
+        }
+        .onChange(of: focused) { _, now in if !now { commit() } }
+    }
+
+    private func commit() {
+        model.setPendingEdit(key, nil)
+        if isEdited, let t = TimeFormat.parse(text) { onCommit(t) }
+        revertLater()
+    }
+
+    private func nudge(_ direction: Double) {
+        let base = isEdited ? (TimeFormat.parse(text) ?? value) : value
+        model.setPendingEdit(key, nil)
+        onCommit(base + direction * step)
+        revertLater()
+    }
+
+    private func revert() {
+        text = TimeFormat.timecode(value)
+        model.setPendingEdit(key, nil)
+    }
+
+    /// Shows the accepted (possibly clamped) value even when it did not change.
+    private func revertLater() {
+        let current = key == "in" ? { model.inPoint } : { model.outPoint }
+        DispatchQueue.main.async { text = TimeFormat.timecode(current()) }
     }
 }

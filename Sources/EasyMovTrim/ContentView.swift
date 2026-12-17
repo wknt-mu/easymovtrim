@@ -11,7 +11,13 @@ struct ContentView: View {
                 header
                 preview
                 TransportBar()
-                TimelineStrip()
+                if model.rangeMode {
+                    RangePlaybackBar()
+                }
+                VStack(spacing: 6) {
+                    TimelineStrip()
+                    TimelineZoomBar()
+                }
                 HStack(alignment: .top, spacing: 12) {
                     TrimControls()
                     ExportBox()
@@ -37,11 +43,11 @@ struct ContentView: View {
             return true
         }
         .alert(item: $model.alert) { info in
-            if let url = info.revealURL {
+            if !info.revealURLs.isEmpty {
                 return Alert(
                     title: Text(info.title), message: Text(info.message),
                     primaryButton: .default(Text("Finder で表示")) {
-                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                        NSWorkspace.shared.activateFileViewerSelecting(info.revealURLs)
                     },
                     secondaryButton: .cancel(Text("閉じる")))
             }
@@ -94,7 +100,7 @@ struct ContentView: View {
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 8))
-        .frame(minHeight: 280)
+        .frame(minHeight: 220)
         .onTapGesture { model.togglePlay() }
     }
 
@@ -129,18 +135,19 @@ struct ExportBox: View {
     var body: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 10) {
-                Picker("", selection: $model.exportQuality) {
-                    ForEach(ExportQuality.allCases) { q in
-                        Text(q.title).tag(q)
+                Picker("", selection: $model.exportMode) {
+                    ForEach(ExportMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
                     }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
 
-                Text(model.exportQuality.detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                switch model.exportMode {
+                case .light: detail(ExportQuality.light.detail)
+                case .high: detail(ExportQuality.high.detail)
+                case .both: bothOptions
+                }
 
                 Button {
                     model.exportMovie()
@@ -151,11 +158,44 @@ struct ExportBox: View {
                 .controlSize(.large)
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut("e", modifiers: .command)
+                .disabled(!model.canExport)
             }
             .padding(6)
         } label: {
             Label("エクスポート", systemImage: "film")
         }
         .disabled(model.asset == nil || model.isBusy)
+    }
+
+    private func detail(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var bothOptions: some View {
+        let suffix = ExportPlan.sanitize(model.lightSuffix)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("軽量版の末尾")
+                TextField(ExportPlan.defaultLightSuffix, text: $model.lightSuffix)
+                    .textFieldStyle(.roundedBorder)
+                    .help("軽量版のファイル名の末尾に付ける文字")
+            }
+            if suffix.isEmpty {
+                Text("軽量版の末尾に付ける名前を入力してください")
+                    .font(.caption).foregroundStyle(.orange)
+            } else {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("高品質: \(model.suggestedBaseName).mp4")
+                    Text("軽量: \(model.suggestedBaseName)\(suffix).mp4")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            }
+        }
     }
 }

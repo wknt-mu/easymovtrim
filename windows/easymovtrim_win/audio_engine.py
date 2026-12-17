@@ -237,6 +237,10 @@ class AudioEngine:
     def set_loop(self, loop: bool) -> None:
         self._loop = loop
 
+    def set_stop(self, stop_at: Optional[float]) -> None:
+        """Changes where playback stops while it is running (None = play to the end)."""
+        self._stop_at = int(stop_at * SAMPLE_RATE) if stop_at is not None else None
+
     def pause(self) -> None:
         if self._playing:
             self._playing = False

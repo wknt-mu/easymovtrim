@@ -8,7 +8,12 @@ struct AlertInfo: Identifiable {
     let id = UUID()
     let title: String
     let message: String
-    var revealURL: URL?
+    var revealURLs: [URL] = []
+}
+
+struct TimedThumbnail {
+    let time: Double
+    let image: NSImage
 }
 
 /// Main application state. All members are used from the main thread.
@@ -30,12 +35,26 @@ final class AppModel: ObservableObject {
     @Published private(set) var frameRate: Double = 30
     @Published private(set) var mediaInfo = ""
     @Published private(set) var hasAudio = false
-    @Published private(set) var thumbnails: [NSImage] = []
+    /// Sorted by time. Starts with an overview; more are added for the visible part when zoomed in.
+    @Published private(set) var thumbnails: [TimedThumbnail] = []
 
     // Transport
     @Published var currentTime: Double = 0
     @Published private(set) var isPlaying = false
-    @Published var loopRange = false
+    @Published var loopRange = false {
+        didSet {
+            if loopRange && isPlaying {
+                rangeMode = true
+                stopAtOutPoint = true
+            }
+        }
+    }
+    /// While true the range playback bar is shown and play/pause works on the trim range only.
+    @Published private(set) var rangeMode = false
+
+    // Timeline zoom
+    @Published private(set) var visibleStart: Double = 0
+    @Published private(set) var visibleSpan: Double = 0
 
     // Trim
     @Published private(set) var inPoint: Double = 0
@@ -63,7 +82,12 @@ final class AppModel: ObservableObject {
     @Published private(set) var availableEffects: [AVAudioUnitComponent] = []
 
     // Export / busy state
-    @Published var exportQuality: ExportQuality = .high
+    @Published var exportMode: ExportMode = ExportMode(rawValue: UserDefaults.standard.string(forKey: "exportMode") ?? "") ?? .high {
+        didSet { UserDefaults.standard.set(exportMode.rawValue, forKey: "exportMode") }
+    }
+    @Published var lightSuffix: String = UserDefaults.standard.string(forKey: "lightSuffix") ?? ExportPlan.defaultLightSuffix {
+        didSet { UserDefaults.standard.set(lightSuffix, forKey: "lightSuffix") }
+    }
     @Published private(set) var busyMessage: String?
     @Published private(set) var busyProgress: Double?
     @Published var alert: AlertInfo?
@@ -77,6 +101,9 @@ final class AppModel: ObservableObject {
     private var isSeeking = false
     private var chaseTime = CMTime.zero
     private var stopAtOutPoint = false
+    private var detailTask: Task<Void, Never>?
+    private var thumbnailGeneration = 0
+    private var pendingEdits: [String: () -> Void] = [:]
 
     init() {
         meter = MeterModel(state: meterState)
@@ -181,6 +208,11 @@ final class AppModel: ObservableObject {
             self.inPoint = 0
             self.outPoint = self.duration
             self.currentTime = 0
+            self.rangeMode = false
+            self.stopAtOutPoint = false
+            self.pendingEdits = [:]
+            self.visibleStart = 0
+            self.visibleSpan = self.duration
             var info = "\(Int(abs(display.width)))×\(Int(abs(display.height)))  ·  \(String(format: "%.2f", self.frameRate))fps  ·  \(TimeFormat.timecode(duration))"
             if !self.hasAudio { info += "  ·  音声なし" }
             if prepared.converted { info += "  ·  ffmpeg で変換済み" }
@@ -198,6 +230,8 @@ final class AppModel: ObservableObject {
 
     private func generateThumbnails(asset: AVAsset, duration: Double) {
         thumbnailTask?.cancel()
+        detailTask?.cancel()
+        thumbnailGeneration += 1
         thumbnails = []
         guard duration > 0 else { return }
         let count = 30
@@ -211,17 +245,135 @@ final class AppModel: ObservableObject {
             let times = (0..<count).map {
                 CMTime(seconds: duration * (Double($0) + 0.5) / Double(count), preferredTimescale: 600)
             }
-            var images: [NSImage] = []
+            var images: [TimedThumbnail] = []
             for await result in generator.images(for: times) {
                 if Task.isCancelled { return }
                 if let cg = try? result.image {
-                    images.append(NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
-                    if images.count % 6 == 0 || images.count == count {
-                        self?.thumbnails = images
-                    }
+                    images.append(Self.thumbnail(cg, at: result.requestedTime.seconds))
+                    if images.count % 6 == 0 { self?.mergeThumbnails(images) ; images = [] }
                 }
             }
-            self?.thumbnails = images
+            self?.mergeThumbnails(images)
+        }
+    }
+
+    private static func thumbnail(_ cg: CGImage, at time: Double) -> TimedThumbnail {
+        TimedThumbnail(time: time, image: NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
+    }
+
+    private func mergeThumbnails(_ new: [TimedThumbnail]) {
+        guard !new.isEmpty else { return }
+        thumbnails = (thumbnails + new).sorted { $0.time < $1.time }
+    }
+
+    /// Fills in frames for the visible part of a zoomed timeline (debounced).
+    func requestDetailThumbnails(cellTimes: [Double], cellDuration: Double) {
+        detailTask?.cancel()
+        guard let asset, cellDuration > 0 else { return }
+        let missing = cellTimes.filter { t in
+            t < duration && !thumbnails.contains { abs($0.time - t) <= cellDuration * 0.5 }
+        }
+        guard !missing.isEmpty else { return }
+        let generation = thumbnailGeneration
+        detailTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            if Task.isCancelled { return }
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 240, height: 240)
+            let tolerance = CMTime(seconds: cellDuration / 2, preferredTimescale: 60_000)
+            generator.requestedTimeToleranceBefore = tolerance
+            generator.requestedTimeToleranceAfter = tolerance
+            for await result in generator.images(for: missing.map { CMTime(seconds: $0, preferredTimescale: 60_000) }) {
+                guard let self, !Task.isCancelled, self.thumbnailGeneration == generation else { return }
+                if let cg = try? result.image {
+                    if self.thumbnails.count > 600 { self.trimThumbnails() }
+                    self.mergeThumbnails([Self.thumbnail(cg, at: result.requestedTime.seconds)])
+                }
+            }
+        }
+    }
+
+    /// Keeps memory bounded: drops every other frame outside the visible part.
+    private func trimThumbnails() {
+        let lo = visibleStart, hi = visibleStart + visibleSpan
+        thumbnails = thumbnails.enumerated().filter { i, t in (lo...hi).contains(t.time) || i % 2 == 0 }.map(\.element)
+    }
+
+    // MARK: - Timeline zoom
+
+    /// Shortest visible stretch: about ten frames.
+    var minimumSpan: Double { min(duration, max(0.2, frameDuration * 10)) }
+    var zoom: Double { visibleSpan > 0 ? duration / visibleSpan : 1 }
+    var isZoomed: Bool { visibleSpan < duration - 0.000_1 }
+
+    /// 0 = whole video, 1 = maximum zoom (logarithmic, for the slider).
+    var zoomPosition: Double {
+        guard duration > minimumSpan, visibleSpan > 0 else { return 0 }
+        return (log(duration / visibleSpan) / log(duration / minimumSpan)).clamped(0, 1)
+    }
+
+    func setZoomPosition(_ position: Double) {
+        guard duration > minimumSpan else { return }
+        setSpan(duration / pow(duration / minimumSpan, position.clamped(0, 1)), anchor: zoomAnchor)
+    }
+
+    func zoomTimeline(by factor: Double, anchor: Double? = nil) {
+        guard duration > 0, factor > 0 else { return }
+        setSpan(visibleSpan / factor, anchor: anchor ?? zoomAnchor)
+    }
+
+    /// Buttons and the slider zoom around the playhead when it is on screen.
+    private var zoomAnchor: Double {
+        let visible = visibleStart...(visibleStart + visibleSpan)
+        return visible.contains(currentTime) ? currentTime : visibleStart + visibleSpan / 2
+    }
+
+    private func setSpan(_ span: Double, anchor: Double) {
+        let newSpan = span.clamped(minimumSpan, duration)
+        let ratio = visibleSpan > 0 ? (anchor - visibleStart) / visibleSpan : 0.5
+        visibleSpan = newSpan
+        scrollTimeline(to: anchor - ratio * newSpan)
+    }
+
+    func scrollTimeline(to start: Double) {
+        visibleStart = start.clamped(0, max(0, duration - visibleSpan))
+    }
+
+    func showWholeTimeline() {
+        visibleStart = 0
+        visibleSpan = duration
+    }
+
+    func zoomToRange() {
+        guard duration > 0 else { return }
+        visibleSpan = (rangeDuration * 1.1).clamped(minimumSpan, duration)
+        scrollTimeline(to: inPoint - (visibleSpan - rangeDuration) / 2)
+    }
+
+    private func revealInTimeline(_ t: Double) {
+        guard isZoomed else { return }
+        if t < visibleStart {
+            scrollTimeline(to: t)
+        } else if t > visibleStart + visibleSpan {
+            scrollTimeline(to: t - visibleSpan)
+        }
+    }
+
+    // MARK: - Text field edits
+
+    /// A time field registers its uncommitted text here, so that buttons (which do not take
+    /// keyboard focus on macOS) never act on a stale value.
+    func setPendingEdit(_ key: String, _ commit: (() -> Void)?) {
+        pendingEdits[key] = commit
+    }
+
+    func commitPendingEdits() {
+        let edits = pendingEdits
+        pendingEdits = [:]
+        edits.values.forEach { $0() }
+        if let window = NSApp.keyWindow, window.firstResponder is NSText {
+            window.makeFirstResponder(nil)   // so Space and the other shortcuts work again
         }
     }
 
@@ -231,6 +383,7 @@ final class AppModel: ObservableObject {
         guard !isSeeking else { return }
         let t = time.seconds
         guard t.isFinite else { return }
+        let wasVisible = currentTime >= visibleStart && currentTime <= visibleStart + visibleSpan
         currentTime = t
         guard isPlaying else { return }
         if (loopRange || stopAtOutPoint) && t >= outPoint {
@@ -241,34 +394,67 @@ final class AppModel: ObservableObject {
                 stopAtOutPoint = false
                 seek(to: outPoint)
             }
+        } else if isZoomed, wasVisible, t > visibleStart + visibleSpan {
+            scrollTimeline(to: t - visibleSpan * 0.05)   // turn the page while playing
         }
     }
 
     func togglePlay() {
         guard asset != nil, !isBusy else { return }
+        commitPendingEdits()
         if isPlaying {
             player.pause()
             stopAtOutPoint = false
+        } else if rangeMode || loopRange {
+            resumeRange()
         } else {
-            if currentTime >= duration - 0.02 || (loopRange && (currentTime < inPoint || currentTime >= outPoint)) {
-                seek(to: inPoint)
-            }
+            if currentTime >= duration - 0.02 { seek(to: inPoint) }
             player.play()
         }
     }
 
+    /// Starts range playback from the in point and shows the range bar.
     func playRange() {
         guard asset != nil, !isBusy else { return }
-        stopAtOutPoint = true
+        commitPendingEdits()
         seek(to: inPoint)
         chain.reset()
+        resumeRange()
+    }
+
+    private func resumeRange() {
+        rangeMode = true
+        if currentTime < inPoint - 0.001 || currentTime >= outPoint - 0.02 { seek(to: inPoint) }
+        stopAtOutPoint = true
         player.play()
+    }
+
+    /// Closes the range bar; playback (if running) continues through the whole video.
+    func exitRangeMode() {
+        rangeMode = false
+        stopAtOutPoint = false
+        loopRange = false
+    }
+
+    /// Scrubbing on the main timeline. Leaving the range also leaves range playback.
+    func scrub(to t: Double) {
+        if rangeMode && (t < inPoint || t > outPoint) { exitRangeMode() }
+        seek(to: t)
+    }
+
+    func seekInRange(fraction: Double) {
+        seek(to: inPoint + rangeDuration * fraction.clamped(0, 1))
+    }
+
+    var rangeFraction: Double {
+        rangeDuration > 0 ? ((currentTime - inPoint) / rangeDuration).clamped(0, 1) : 0
     }
 
     func seek(to seconds: Double) {
         guard asset != nil else { return }
         let t = seconds.clamped(0, duration)
         currentTime = t
+        revealInTimeline(t)
         chaseTime = CMTime(seconds: t, preferredTimescale: 60_000)
         if !isSeeking { seekToChaseTime() }
     }
@@ -369,27 +555,54 @@ final class AppModel: ObservableObject {
 
     // MARK: - Export
 
+    var canExport: Bool {
+        asset != nil && !isBusy && (exportMode != .both || !ExportPlan.sanitize(lightSuffix).isEmpty)
+    }
+
+    var suggestedBaseName: String {
+        "\(sourceURL?.deletingPathExtension().lastPathComponent ?? "movie")_trim"
+    }
+
     func exportMovie() {
-        guard let asset, !isBusy, rangeDuration > 0 else { return }
+        commitPendingEdits()
+        guard let asset, canExport, rangeDuration > 0 else { return }
         player.pause()
+        let mode = exportMode
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.mpeg4Movie]
         panel.canCreateDirectories = true
-        let base = sourceURL?.deletingPathExtension().lastPathComponent ?? "movie"
-        panel.nameFieldStringValue = "\(base)_trim\(exportQuality == .light ? "_light" : "").mp4"
+        panel.nameFieldStringValue = suggestedBaseName + (mode == .light ? ExportPlan.defaultLightSuffix : "") + ".mp4"
+        if mode == .both {
+            panel.message = "高品質版のファイル名を決めてください。軽量版は同じ場所に、末尾に「\(ExportPlan.sanitize(lightSuffix))」を付けて保存します。"
+        }
         if let dir = sourceURL?.deletingLastPathComponent() {
             panel.directoryURL = dir
         }
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        let jobs = ExportPlan.jobs(mode: mode, url: url, lightSuffix: lightSuffix)
+
+        // Never write over the video being trimmed.
+        if let source = sourceURL?.resolvingSymlinksInPath().path.lowercased(),
+           jobs.contains(where: { $0.url.resolvingSymlinksInPath().path.lowercased() == source }) {
+            alert = AlertInfo(title: "別の名前で保存してください", message: "元の動画と同じファイルには書き出せません。")
+            return
+        }
+        // The save panel only asked about the first file.
+        if let extra = jobs.dropFirst().first(where: { FileManager.default.fileExists(atPath: $0.url.path) }) {
+            let confirm = NSAlert()
+            confirm.messageText = "「\(extra.url.lastPathComponent)」はすでに存在します。置き換えますか？"
+            confirm.addButton(withTitle: "置き換える")
+            confirm.addButton(withTitle: "キャンセル")
+            guard confirm.runModal() == .alertFirstButtonReturn else { return }
+        }
 
         let exporter = VideoExporter()
         self.exporter = exporter
-        busyMessage = "MP4 を書き出しています（\(exportQuality.title)）…"
+        busyMessage = "MP4 を書き出しています…"
         busyProgress = 0
         let range = CMTimeRange(
             start: CMTime(seconds: inPoint, preferredTimescale: 60_000),
             end: CMTime(seconds: outPoint, preferredTimescale: 60_000))
-        let quality = exportQuality
 
         Task { @MainActor in
             defer {
@@ -397,18 +610,27 @@ final class AppModel: ObservableObject {
                 self.busyMessage = nil
                 self.busyProgress = nil
             }
+            var finished: [URL] = []
+            let savedNote = { finished.isEmpty ? "" : "\n\n書き出し済み: " + finished.map(\.lastPathComponent).joined(separator: "、") }
             do {
-                try await exporter.export(
-                    asset: asset, timeRange: range, quality: quality,
-                    audioParams: audioParams, chain: chain, to: url
-                ) { [weak self] p in
-                    DispatchQueue.main.async { self?.busyProgress = p }
-                }
-                alert = AlertInfo(title: "書き出しが完了しました", message: url.path, revealURL: url)
+                try await exporter.run(
+                    jobs, asset: asset, timeRange: range, audioParams: audioParams, chain: chain,
+                    progress: { [weak self] index, p in
+                        DispatchQueue.main.async {
+                            guard let self, self.exporter === exporter else { return }
+                            let step = jobs.count > 1 ? "\(index + 1)/\(jobs.count) " : ""
+                            self.busyMessage = "MP4 を書き出しています（\(step)\(jobs[index].quality.title)）…"
+                            self.busyProgress = p
+                        }
+                    },
+                    finished: { finished.append($0.url) })
+                alert = AlertInfo(title: "書き出しが完了しました", message: finished.map(\.path).joined(separator: "\n"), revealURLs: finished)
             } catch is CancellationError {
-                // cancelled by user
+                if !finished.isEmpty {
+                    alert = AlertInfo(title: "書き出しを中止しました", message: "途中のファイルは削除しました。" + savedNote(), revealURLs: finished)
+                }
             } catch {
-                alert = AlertInfo(title: "書き出しエラー", message: error.localizedDescription)
+                alert = AlertInfo(title: "書き出しエラー", message: error.localizedDescription + savedNote(), revealURLs: finished)
             }
         }
     }

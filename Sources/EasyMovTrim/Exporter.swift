@@ -45,6 +45,54 @@ enum ExportQuality: String, CaseIterable, Identifiable {
     }
 }
 
+/// What the user asked for: one quality, or both from a single save dialog.
+enum ExportMode: String, CaseIterable, Identifiable {
+    case light
+    case high
+    case both
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .light: return ExportQuality.light.title
+        case .high: return ExportQuality.high.title
+        case .both: return "両方"
+        }
+    }
+}
+
+struct ExportJob {
+    let quality: ExportQuality
+    let url: URL
+}
+
+enum ExportPlan {
+    static let defaultLightSuffix = "_light"
+
+    /// Drops characters that cannot be used in file names (on macOS or Windows).
+    static func sanitize(_ suffix: String) -> String {
+        let banned = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters).union(.newlines)
+        return String(suffix.unicodeScalars.filter { !banned.contains($0) }.map(Character.init))
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".").union(.whitespaces))
+    }
+
+    static func lightURL(for highURL: URL, suffix: String) -> URL {
+        let base = highURL.deletingPathExtension().lastPathComponent
+        return highURL.deletingLastPathComponent().appendingPathComponent("\(base)\(sanitize(suffix)).mp4")
+    }
+
+    /// In "both" mode `url` is the high quality file; the light one sits next to it with the suffix.
+    static func jobs(mode: ExportMode, url: URL, lightSuffix: String) -> [ExportJob] {
+        switch mode {
+        case .light: return [ExportJob(quality: .light, url: url)]
+        case .high: return [ExportJob(quality: .high, url: url)]
+        case .both: return [ExportJob(quality: .high, url: url),
+                            ExportJob(quality: .light, url: lightURL(for: url, suffix: lightSuffix))]
+        }
+    }
+}
+
 enum ExportError: LocalizedError {
     case noVideo
     case failed(String)
@@ -318,5 +366,26 @@ final class VideoExporter {
             allocator: kCFAllocatorDefault, sampleBuffer: sample,
             sampleTimingEntryCount: count, sampleTimingArray: &infos, sampleBufferOut: &out)
         return out
+    }
+}
+
+extension VideoExporter {
+    /// Runs the jobs one after another. `progress` gets the job index and the overall 0...1 fraction;
+    /// `finished` is called after each completed file. A cancel stops the remaining jobs too.
+    func run(
+        _ jobs: [ExportJob], asset: AVAsset, timeRange: CMTimeRange,
+        audioParams: AudioParams, chain: EffectChain,
+        progress: @escaping (Int, Double) -> Void,
+        finished: (ExportJob) -> Void
+    ) async throws {
+        for (index, job) in jobs.enumerated() {
+            if isCancelled { throw CancellationError() }
+            progress(index, Double(index) / Double(jobs.count))
+            try await export(asset: asset, timeRange: timeRange, quality: job.quality,
+                             audioParams: audioParams, chain: chain, to: job.url) { p in
+                progress(index, (Double(index) + p) / Double(jobs.count))
+            }
+            finished(job)
+        }
     }
 }

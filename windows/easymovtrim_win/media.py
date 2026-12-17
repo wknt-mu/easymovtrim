@@ -4,11 +4,13 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -271,7 +273,49 @@ def make_preview_proxy(info: MediaInfo, out_path: Path, progress: Optional[Progr
 
 
 def format_timecode(seconds: float) -> str:
-    s = max(0.0, seconds)
-    h = int(s // 3600)
-    m = int((s % 3600) // 60)
-    return f"{h:02d}:{m:02d}:{s % 60:06.3f}"
+    """00:01:23.456 (whole milliseconds, so 59.9996 never prints as 60.000)"""
+    ms = int(round(max(0.0, seconds) * 1000))
+    return f"{ms // 3_600_000:02d}:{ms // 60_000 % 60:02d}:{ms // 1000 % 60:02d}.{ms % 1000:03d}"
+
+
+_NUMBER = re.compile(r"[0-9]+(\.[0-9]*)?|\.[0-9]+")
+
+
+def parse_timecode(text: str) -> Optional[float]:
+    """Parses "1:02:03.5", "2:03", "83.5", "1h2m3s" and "1時間2分3秒"; None when invalid."""
+    t = "".join(unicodedata.normalize("NFKC", text).lower().split()).replace(",", ".")
+    for word, unit in (("時間", "h"), ("時", "h"), ("分", "m"), ("秒", "s")):
+        t = t.replace(word, unit)
+
+    def number(part: str, fraction: bool = True) -> Optional[float]:
+        if not _NUMBER.fullmatch(part) or (not fraction and "." in part):
+            return None
+        return float(part)
+
+    if any(c in t for c in "hms"):
+        total, rest = 0.0, t
+        for unit, factor in (("h", 3600), ("m", 60), ("s", 1)):
+            if unit not in rest:
+                continue
+            head, rest = rest.split(unit, 1)
+            v = number(head)
+            if v is None:
+                return None
+            total += v * factor
+        if rest:  # "1m30" means 1 min 30 s; anything after "s" or "h" is ambiguous
+            v = number(rest)
+            if "m" not in t or "s" in t or v is None:
+                return None
+            total += v
+        return total
+
+    parts = t.split(":")
+    if len(parts) > 3:
+        return None
+    total = 0.0
+    for i, part in enumerate(parts):
+        v = number(part, fraction=i == len(parts) - 1)
+        if v is None:
+            return None
+        total = total * 60 + v
+    return total

@@ -1,7 +1,8 @@
 """Entry point.
 
 GUI:       python -m easymovtrim_win [file]
-Headless:  python -m easymovtrim_win --export IN OUT [--in S] [--out S] [--quality light|high]
+Headless:  python -m easymovtrim_win --export IN OUT [--in 0:01.5] [--out 1:09] [--quality light|high|both]
+                    [--light-suffix _light]
                     [--fadein S] [--fadeout S] [--volume DB] [--plugin PATH]
 """
 from __future__ import annotations
@@ -14,13 +15,20 @@ import threading
 def run_headless(argv: list[str]) -> int:
     from . import media
     from .audio_engine import AudioParams, PluginSlot, db_to_gain, load_plugin
-    from .exporter import HIGH, LIGHT, export
+    from .exporter import DEFAULT_LIGHT_SUFFIX, plan_jobs, run_jobs, sanitize_suffix
+
+    def timecode(text: str) -> float:
+        t = media.parse_timecode(text)
+        if t is None:
+            raise argparse.ArgumentTypeError(f"invalid time: {text}")
+        return t
 
     ap = argparse.ArgumentParser(prog="EasyMovTrim")
     ap.add_argument("--export", nargs=2, metavar=("IN", "OUT"), required=True)
-    ap.add_argument("--in", dest="start", type=float, default=0.0)
-    ap.add_argument("--out", dest="end", type=float)
-    ap.add_argument("--quality", choices=["light", "high"], default="high")
+    ap.add_argument("--in", dest="start", type=timecode, default=0.0)
+    ap.add_argument("--out", dest="end", type=timecode)
+    ap.add_argument("--quality", choices=["light", "high", "both"], default="high")
+    ap.add_argument("--light-suffix", default=DEFAULT_LIGHT_SUFFIX)
     ap.add_argument("--fadein", type=float)
     ap.add_argument("--fadeout", type=float)
     ap.add_argument("--volume", type=float, default=0.0)
@@ -29,7 +37,11 @@ def run_headless(argv: list[str]) -> int:
 
     src, dst = a.export
     info = media.probe(src)
-    end = a.end if a.end is not None else info.duration
+    end = min(a.end, info.duration) if a.end is not None else info.duration
+    if end <= a.start:
+        ap.error("--out must be after --in")
+    if a.quality == "both" and not sanitize_suffix(a.light_suffix):
+        ap.error("--light-suffix must not be empty")
     norm = lambda v: min(5.0, max(0.1, round(v, 1)))
     params = AudioParams(
         gain=db_to_gain(a.volume),
@@ -43,14 +55,13 @@ def run_headless(argv: list[str]) -> int:
         slots.append(PluginSlot(name=getattr(plugin, "name", p), path=p, plugin=plugin))
         print(f"plugin: {slots[-1].name}")
 
-    def progress(p: float) -> None:
+    def progress(_: int, p: float) -> None:
         # sys.stderr is None in windowed (no console) builds
         if sys.stderr is not None:
             sys.stderr.write(f"\rexport {p * 100:5.1f}%")
 
-    export(info, dst, a.start, end, LIGHT if a.quality == "light" else HIGH, params, slots,
-           threading.Lock(), progress, threading.Event())
-    print(f"\ndone: {dst}")
+    run_jobs(plan_jobs(a.quality, dst, a.light_suffix), info, a.start, end, params, slots, threading.Lock(),
+             progress, lambda job: print(f"\ndone ({job.quality.key}): {job.path}"), threading.Event())
     return 0
 
 

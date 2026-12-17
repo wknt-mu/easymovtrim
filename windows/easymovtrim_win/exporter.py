@@ -1,6 +1,7 @@
 """Trim + MP4 export. Audio is rendered offline through the same chain as preview."""
 from __future__ import annotations
 
+import re
 import threading
 import uuid
 from dataclasses import dataclass
@@ -32,7 +33,44 @@ LIGHT = Quality("light", "軽量", "H.264・最大720p・低ビットレート /
                 1280, 720, 26, "128k", 0.08, 800_000, 4_000_000)
 HIGH = Quality("high", "高品質", "H.264・元の解像度・高画質 / AAC 256kbps",
                0, 0, 18, "256k", 0.2, 6_000_000, 60_000_000)
-QUALITIES = [LIGHT, HIGH]
+DEFAULT_LIGHT_SUFFIX = "_light"
+
+
+@dataclass(frozen=True)
+class ExportJob:
+    quality: Quality
+    path: str
+
+
+def sanitize_suffix(suffix: str) -> str:
+    """Drops characters that cannot be used in file names."""
+    return re.sub(r'[\x00-\x1f\x7f/\\:*?"<>|]', "", suffix).strip(". \t\u3000")
+
+
+def light_path(high_path: str, suffix: str) -> str:
+    p = Path(high_path)
+    return str(p.with_name(f"{p.stem}{sanitize_suffix(suffix)}.mp4"))
+
+
+def plan_jobs(mode: str, path: str, light_suffix: str) -> list[ExportJob]:
+    """mode: "light", "high" or "both". In "both", `path` is the high quality file."""
+    if mode == "both":
+        return [ExportJob(HIGH, path), ExportJob(LIGHT, light_path(path, light_suffix))]
+    return [ExportJob(LIGHT if mode == "light" else HIGH, path)]
+
+
+def run_jobs(jobs: list[ExportJob], info: MediaInfo, start: float, end: float, params: AudioParams,
+             slots: list[PluginSlot], chain_lock: threading.Lock,
+             progress: Callable[[int, float], None], finished: Callable[[ExportJob], None],
+             cancel: threading.Event) -> None:
+    """Exports the jobs one after another; `progress` gets (job index, overall 0..1)."""
+    n = len(jobs)
+    for i, job in enumerate(jobs):
+        if cancel.is_set():
+            raise media.Cancelled()
+        export(info, job.path, start, end, job.quality, params, slots, chain_lock,
+               lambda p, i=i: progress(i, (i + p) / n), cancel)
+        finished(job)
 
 
 def target_size(info: MediaInfo, q: Quality) -> tuple[int, int]:
@@ -87,6 +125,7 @@ def export(info: MediaInfo, out_path: str, start: float, end: float, quality: Qu
                 raise
             except Exception as e:
                 last = e
+        Path(out_path).unlink(missing_ok=True)
         raise last
     except media.Cancelled:
         Path(out_path).unlink(missing_ok=True)

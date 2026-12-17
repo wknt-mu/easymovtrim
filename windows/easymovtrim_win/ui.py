@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import numpy as np
-from PySide6.QtCore import QEvent, QObject, QThread, QTimer, QUrl, Qt, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QSettings, QThread, QTimer, QUrl, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QKeySequence, QPalette, QPixmap
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -25,9 +25,9 @@ from . import APP_VERSION, COPYRIGHT, ISSUES_URL, REPOSITORY_URL, media
 from .audio_engine import (
     SILENCE_DB, AudioEngine, AudioParams, PluginSlot, db_to_gain, load_plugin, plugin_names_in, scan_plugins,
 )
-from .exporter import HIGH, LIGHT, QUALITIES, export
+from .exporter import DEFAULT_LIGHT_SUFFIX, HIGH, LIGHT, plan_jobs, run_jobs, sanitize_suffix
 from .media import MediaInfo, format_timecode
-from .widgets import FaderWidget, MeterWidget, TimelineWidget
+from .widgets import FaderWidget, MeterWidget, RangeBar, TimecodeBox, TimelineWidget, ZoomBar
 
 APP_NAME = "EasyMovTrim"
 MIN_RANGE = 0.1
@@ -275,11 +275,14 @@ class MainWindow(QMainWindow):
         self.out_point = 0.0
         self.current = 0.0
         self.loop = False
+        self.range_mode = False   # the range bar is shown; play/pause works on the trim range only
+        self.settings = QSettings(APP_NAME, APP_NAME)
         self.using_proxy = False
         self._was_playing = False
         self._last_resync = 0.0
         self._workers: list[Worker] = []
         self._thumb_worker: Optional[Worker] = None
+        self._detail_worker: Optional[Worker] = None
         self._plugin_paths: Optional[list[Path]] = None
         self._busy: Optional[QProgressDialog] = None
 
@@ -289,6 +292,7 @@ class MainWindow(QMainWindow):
         self.player.errorOccurred.connect(self._on_player_error)
 
         self._build_ui()
+        self._update_export_options()
         self._build_menu()
         self._sync_params()
         self._refresh()
@@ -368,11 +372,21 @@ class MainWindow(QMainWindow):
         self.transport.setLayout(tr)
         lv.addWidget(self.transport)
 
+        self.range_bar = RangeBar()
+        self.range_bar.toggled.connect(self.toggle_play)
+        self.range_bar.closed.connect(self.exit_range_mode)
+        self.range_bar.scrubbed.connect(lambda f: self.seek(self.in_point + (self.out_point - self.in_point) * f))
+        self.range_bar.hide()
+        lv.addWidget(self.range_bar)
+
         self.timeline = TimelineWidget()
-        self.timeline.seekRequested.connect(self.seek)
+        self.timeline.seekRequested.connect(self.scrub)
+        self.timeline.detailRequested.connect(self._load_detail)
         self.timeline.inRequested.connect(lambda t: (self.set_in(t), self.seek(self.in_point)))
         self.timeline.outRequested.connect(lambda t: (self.set_out(t), self.seek(self.out_point)))
         lv.addWidget(self.timeline)
+        self.zoom_bar = ZoomBar(self.timeline)
+        lv.addWidget(self.zoom_bar)
 
         bottom = QHBoxLayout()
         bottom.addWidget(self._build_trim_box(), 1)
@@ -386,21 +400,11 @@ class MainWindow(QMainWindow):
         h.addWidget(self._build_audio_panel())
         self.setCentralWidget(root)
 
-    def _seconds_box(self) -> QDoubleSpinBox:
-        sb = QDoubleSpinBox()
-        sb.setDecimals(3)
-        sb.setSuffix(" 秒")
-        sb.setRange(0, 0)
-        sb.setKeyboardTracking(False)
-        sb.setMinimumWidth(130)
-        sb.setAlignment(Qt.AlignRight)
-        return sb
-
     def _build_trim_box(self) -> QGroupBox:
-        box = QGroupBox("トリム範囲（秒）")
+        box = QGroupBox("トリム範囲（時:分:秒）")
         g = QGridLayout(box)
-        self.in_box = self._seconds_box()
-        self.out_box = self._seconds_box()
+        self.in_box = TimecodeBox()
+        self.out_box = TimecodeBox()
         self.in_box.valueChanged.connect(self.set_in)
         self.out_box.valueChanged.connect(self.set_out)
         self.in_tc = QLabel()
@@ -433,19 +437,30 @@ class MainWindow(QMainWindow):
         box.setFixedWidth(340)
         v = QVBoxLayout(box)
         row = QHBoxLayout()
-        self.quality_group = QButtonGroup(self)
-        for i, q in enumerate(QUALITIES):
-            rb = QRadioButton(q.title)
-            rb.setChecked(q is HIGH)
-            self.quality_group.addButton(rb, i)
+        self.mode_group = QButtonGroup(self)
+        self.mode_buttons: dict[str, QRadioButton] = {}
+        saved = str(self.settings.value("exportMode", "high"))
+        for key, title in (("light", LIGHT.title), ("high", HIGH.title), ("both", "両方")):
+            rb = QRadioButton(title)
+            rb.setChecked(key == (saved if saved in ("light", "high", "both") else "high"))
+            rb.toggled.connect(self._update_export_options)
+            self.mode_group.addButton(rb)
+            self.mode_buttons[key] = rb
             row.addWidget(rb)
         row.addStretch()
         v.addLayout(row)
-        self.quality_detail = QLabel(HIGH.detail)
+        self.suffix_row = QWidget()
+        sr = QHBoxLayout(self.suffix_row)
+        sr.setContentsMargins(0, 0, 0, 0)
+        sr.addWidget(QLabel("軽量版の末尾"))
+        self.suffix_edit = QLineEdit(str(self.settings.value("lightSuffix", DEFAULT_LIGHT_SUFFIX)))
+        self.suffix_edit.setPlaceholderText(DEFAULT_LIGHT_SUFFIX)
+        self.suffix_edit.setToolTip("軽量版のファイル名の末尾に付ける文字")
+        self.suffix_edit.textChanged.connect(self._update_export_options)
+        sr.addWidget(self.suffix_edit, 1)
+        v.addWidget(self.suffix_row)
+        self.quality_detail = QLabel()
         self.quality_detail.setWordWrap(True)
-        self.quality_detail.setStyleSheet("color:#999; font-size:11px;")
-        self.quality_group.idToggled.connect(
-            lambda i, on: on and self.quality_detail.setText(QUALITIES[i].detail))
         v.addWidget(self.quality_detail)
         self.export_btn = QPushButton("MP4 を書き出す…")
         self.export_btn.setMinimumHeight(36)
@@ -455,6 +470,30 @@ class MainWindow(QMainWindow):
         v.addWidget(self.export_btn)
         self.export_box = box
         return box
+
+    def export_mode(self) -> str:
+        return next((k for k, b in self.mode_buttons.items() if b.isChecked()), "high")
+
+    def _base_name(self) -> str:
+        return f"{Path(self.info.path).stem}_trim" if self.info else "movie_trim"
+
+    def _update_export_options(self, *_) -> None:
+        mode, raw = self.export_mode(), self.suffix_edit.text()
+        suffix = sanitize_suffix(raw)
+        self.settings.setValue("exportMode", mode)
+        self.settings.setValue("lightSuffix", raw)
+        self.suffix_row.setVisible(mode == "both")
+        warn = mode == "both" and not suffix
+        if warn:
+            text = "軽量版の末尾に付ける名前を入力してください"
+        elif mode == "both":
+            text = f"高品質: {self._base_name()}.mp4\n軽量: {self._base_name()}{suffix}.mp4"
+        else:
+            text = (LIGHT if mode == "light" else HIGH).detail
+        self.quality_detail.setTextFormat(Qt.PlainText)
+        self.quality_detail.setText(text)
+        self.quality_detail.setStyleSheet(f"color:{'#ff9f0a' if warn else '#999'}; font-size:11px;")
+        self.export_btn.setEnabled(not warn)
 
     def _build_audio_panel(self) -> QWidget:
         panel = QWidget()
@@ -566,6 +605,17 @@ class MainWindow(QMainWindow):
         p.addAction(QAction("現在位置を開始点に（I）", self, triggered=lambda: self.set_in(self.current)))
         p.addAction(QAction("現在位置を終了点に（O）", self, triggered=lambda: self.set_out(self.current)))
         p.addAction(QAction("範囲をリセット", self, triggered=self.reset_range))
+        t = self.menuBar().addMenu("タイムライン")
+        zoom_in = QAction("拡大", self, triggered=lambda: self.timeline.zoom_by(1.5))
+        zoom_in.setShortcuts([QKeySequence("Ctrl++"), QKeySequence("Ctrl+="), QKeySequence("Ctrl+;")])
+        t.addAction(zoom_in)
+        t.addAction(QAction("縮小", self, shortcut=QKeySequence("Ctrl+-"),
+                            triggered=lambda: self.timeline.zoom_by(1 / 1.5)))
+        t.addSeparator()
+        t.addAction(QAction("全体を表示", self, shortcut=QKeySequence("Ctrl+0"),
+                            triggered=lambda: self.timeline.show_all()))
+        t.addAction(QAction("トリム範囲に合わせる", self, shortcut=QKeySequence("Ctrl+9"),
+                            triggered=lambda: self.timeline.zoom_to_range()))
         h = self.menuBar().addMenu("ヘルプ")
         h.addAction(QAction("EasyMovTrim について", self, triggered=self._show_about))
         h.addAction(QAction("お問い合わせ・不具合報告…", self,
@@ -577,7 +627,7 @@ class MainWindow(QMainWindow):
 
     def _refresh(self) -> None:
         loaded = self.info is not None
-        for w in (self.transport, self.timeline, self.trim_box, self.export_box):
+        for w in (self.transport, self.timeline, self.zoom_bar, self.trim_box, self.export_box):
             w.setEnabled(loaded)
         self.timeline.set_state(self.duration, self.in_point, self.out_point, self.current)
         self.time_label.setText(format_timecode(self.current))
@@ -590,11 +640,18 @@ class MainWindow(QMainWindow):
             sb.setSingleStep(step)
             sb.setValue(val)
             sb.blockSignals(False)
-        self.in_tc.setText(format_timecode(self.in_point))
-        self.out_tc.setText(format_timecode(self.out_point))
+        self.in_tc.setText(f"{self.in_point:.3f} 秒")
+        self.out_tc.setText(f"{self.out_point:.3f} 秒")
         length = max(0.0, self.out_point - self.in_point)
-        self.len_label.setText(f"{length:.3f} 秒   {format_timecode(length)}")
+        self.len_label.setText(f"{format_timecode(length)}   {length:.3f} 秒")
         self.play_btn.setText("❚❚" if self.engine.playing else "▶")
+        self._refresh_range_bar()
+
+    def _refresh_range_bar(self) -> None:
+        self.range_bar.setVisible(self.range_mode)
+        if self.range_mode:
+            self.range_bar.set_state(self.current - self.in_point, self.out_point - self.in_point, self.engine.playing)
+        self.zoom_bar.overview.update()
 
     def _sync_params(self) -> None:
         self.engine.set_params(AudioParams(
@@ -642,6 +699,8 @@ class MainWindow(QMainWindow):
         if self.engine.device_error:
             self.statusBar().showMessage(self.engine.device_error, 10000)
         self.using_proxy = False
+        self.range_mode = False
+        self.timeline.load(info.duration, 1 / (info.fps if info.fps > 0 else 30))
         self.player.setSource(QUrl.fromLocalFile(info.path))
         self.player.pause()
         self.player.setPosition(0)
@@ -651,6 +710,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{name} — {APP_NAME}")
         self._sync_params()
         self._refresh()
+        self._update_export_options()
         self._load_thumbnails(info)
 
     def _on_player_error(self, error, message: str) -> None:
@@ -674,33 +734,44 @@ class MainWindow(QMainWindow):
         self._run(job, "プレビュー用に変換しています…", done)
 
     def _load_thumbnails(self, info: MediaInfo) -> None:
-        if self._thumb_worker is not None:
-            self._thumb_worker.cancel.set()
-        self.timeline.thumbnails = []
         count = 24
+        if self._detail_worker is not None:
+            self._detail_worker.cancel.set()
+        self._thumb_worker = self._fetch_thumbs(
+            info, [info.duration * (i + 0.5) / count for i in range(count)], self._thumb_worker)
+
+    def _load_detail(self, times: list, _cell: float) -> None:
+        """Fills in frames for the visible part of a zoomed timeline."""
+        if self._detail_worker is not None:
+            self._detail_worker.cancel.set()
+        if self.info is not None and times:
+            self._detail_worker = self._fetch_thumbs(self.info, times, None)
+
+    def _fetch_thumbs(self, info: MediaInfo, times: list[float], previous: Optional[Worker]) -> Worker:
+        if previous is not None:
+            previous.cancel.set()
 
         def job(w: Worker):
-            for i in range(count):
+            for t in times:
                 if w.cancel.is_set():
                     return None
-                png = media.thumbnail_png(info.path, info.duration * (i + 0.5) / count)
+                png = media.thumbnail_png(info.path, t)
                 if png:
-                    w.item.emit(png)
+                    w.item.emit((t, png))
             return None
 
         w = Worker(job, self)
-        Relay(self, on_item=lambda png: self._add_thumb(info, png)).attach(w)
-        self._thumb_worker = w
+        Relay(self, on_item=lambda item: self._add_thumb(info, *item)).attach(w)
         self._keep(w)
         w.start()
+        return w
 
-    def _add_thumb(self, info: MediaInfo, png: bytes) -> None:
+    def _add_thumb(self, info: MediaInfo, t: float, png: bytes) -> None:
         if self.info is not info:
             return
         pix = QPixmap()
         if pix.loadFromData(png):
-            self.timeline.thumbnails.append(pix)
-            self.timeline.update()
+            self.timeline.add_thumbnail(t, pix)
 
     # ---------------------------------------------------------------- transport
 
@@ -711,6 +782,7 @@ class MainWindow(QMainWindow):
         playing = self.engine.playing
         if playing:
             t = self.engine.position()
+            self.timeline.follow(self.current, t)
             self.current = t
             if self.player.playbackState() != QMediaPlayer.PlayingState:
                 self.player.play()
@@ -726,26 +798,60 @@ class MainWindow(QMainWindow):
         self.timeline.set_state(self.duration, self.in_point, self.out_point, self.current)
         self.time_label.setText(format_timecode(self.current))
         self.play_btn.setText("❚❚" if playing else "▶")
+        self._refresh_range_bar()
+
+    def _commit_edits(self) -> None:
+        """Applies a time that was typed but not confirmed with Enter yet."""
+        for box in (self.in_box, self.out_box):
+            box.interpretText()
+            box.clearFocus()   # so Space and the other shortcuts work again
 
     def toggle_play(self) -> None:
         if self.info is None:
             return
+        self._commit_edits()
         if self.engine.playing:
             self.pause()
-            return
-        if self.current >= self.duration - 0.02 or (self.loop and not (self.in_point <= self.current < self.out_point)):
-            self.seek(self.in_point)
-        self.engine.play(loop=self.loop)
-        self.player.play()
-        self._last_resync = self.current
+        elif self.range_mode or self.loop:
+            self._resume_range()
+        else:
+            if self.current >= self.duration - 0.02:
+                self.seek(self.in_point)
+            self._start(None)
 
     def play_range(self) -> None:
+        """Starts range playback from the in point and shows the range bar."""
         if self.info is None:
             return
+        self._commit_edits()
         self.seek(self.in_point)
-        self.engine.play(stop_at=None if self.loop else self.out_point, loop=self.loop)
+        self._resume_range()
+
+    def _resume_range(self) -> None:
+        self.range_mode = True
+        if not (self.in_point - 0.001 <= self.current < self.out_point - 0.02):
+            self.seek(self.in_point)
+        self._start(self.out_point)
+
+    def _start(self, stop_at: Optional[float]) -> None:
+        self.engine.play(stop_at=stop_at, loop=self.loop)
         self.player.play()
         self._last_resync = self.current
+        self._refresh_range_bar()
+
+    def exit_range_mode(self) -> None:
+        """Closes the range bar; playback (if running) continues through the whole video."""
+        self.range_mode = False
+        self.set_loop(False)
+        self.engine.set_stop(None)
+        self._refresh_range_bar()
+
+    def scrub(self, t: float) -> None:
+        """Scrubbing on the main timeline. Leaving the range also leaves range playback."""
+        self._commit_edits()
+        if self.range_mode and not (self.in_point <= t <= self.out_point):
+            self.exit_range_mode()
+        self.seek(t)
 
     def pause(self) -> None:
         self.engine.pause()
@@ -763,8 +869,10 @@ class MainWindow(QMainWindow):
         self.engine.seek(t)
         self.player.setPosition(int(t * 1000))
         self._last_resync = t
+        self.timeline.reveal(t)
         self.timeline.set_state(self.duration, self.in_point, self.out_point, self.current)
         self.time_label.setText(format_timecode(t))
+        self._refresh_range_bar()
 
     def step(self, frames: int) -> None:
         if self.info is None:
@@ -777,6 +885,9 @@ class MainWindow(QMainWindow):
         self.loop = on
         self.loop_btn.setChecked(on)
         self.engine.set_loop(on)
+        if on and self.engine.playing:
+            self.range_mode = True
+            self.engine.set_stop(self.out_point)
 
     # ---------------------------------------------------------------- trim
 
@@ -791,6 +902,8 @@ class MainWindow(QMainWindow):
         if self.info is None:
             return
         self.out_point = max(min(self.duration, self.in_point + MIN_RANGE), min(t, self.duration))
+        if self.range_mode and self.engine.playing:
+            self.engine.set_stop(self.out_point)
         self._sync_params()
         self._refresh()
 
@@ -875,36 +988,68 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------------- export
 
     def export_movie(self) -> None:
-        if self.info is None or self.out_point - self.in_point <= 0:
+        if self.info is None:
+            return
+        self._commit_edits()
+        mode, suffix = self.export_mode(), self.suffix_edit.text()
+        if self.out_point - self.in_point <= 0 or (mode == "both" and not sanitize_suffix(suffix)):
             return
         self.pause()
-        quality = QUALITIES[max(0, self.quality_group.checkedId())]
         src = Path(self.info.path)
-        default = src.with_name(f"{src.stem}_trim{'_light' if quality is LIGHT else ''}.mp4")
-        out, _ = QFileDialog.getSaveFileName(self, "MP4 を書き出す", str(default), "MP4 動画 (*.mp4)")
+        default = src.with_name(f"{self._base_name()}{DEFAULT_LIGHT_SUFFIX if mode == 'light' else ''}.mp4")
+        title = "高品質版の保存先（軽量版も同じ場所に保存されます）" if mode == "both" else "MP4 を書き出す"
+        out, _ = QFileDialog.getSaveFileName(self, title, str(default), "MP4 動画 (*.mp4)")
         if not out:
             return
         if not out.lower().endswith(".mp4"):
             out += ".mp4"
+        jobs = plan_jobs(mode, out, suffix)
+        # Never write over the video being trimmed.
+        if any(same_file(job.path, str(src)) for job in jobs):
+            QMessageBox.warning(self, "別の名前で保存してください", "元の動画と同じファイルには書き出せません。")
+            return
+        # The save dialog only asked about the first file.
+        for job in jobs[1:]:
+            if os.path.exists(job.path) and QMessageBox.question(
+                    self, "ファイルの置き換え",
+                    f"「{Path(job.path).name}」はすでに存在します。置き換えますか？") != QMessageBox.Yes:
+                return
         self._sync_params()
         info, start, end, params = self.info, self.in_point, self.out_point, self.engine.params
+        finished: list[str] = []
 
         def job(w: Worker):
-            export(info, out, start, end, quality, params, self.engine.slots, self.engine.chain_lock,
-                   lambda p: w.report(p, f"MP4 を書き出しています（{quality.title}）…"), w.cancel)
-            return out
+            def progress(i: int, p: float) -> None:
+                step = f"{i + 1}/{len(jobs)} " if len(jobs) > 1 else ""
+                w.report(p, f"MP4 を書き出しています（{step}{jobs[i].quality.title}）…")
 
-        def done(path: str):
+            try:
+                run_jobs(jobs, info, start, end, params, self.engine.slots, self.engine.chain_lock, progress,
+                         lambda j: finished.append(j.path), w.cancel)
+            except media.Cancelled:
+                if not finished:
+                    raise
+                return "書き出しを中止しました", "途中のファイルは削除しました。"
+            except Exception as e:
+                if not finished:
+                    raise
+                return "書き出しエラー", str(e)
+            return "書き出しが完了しました", ""
+
+        def done(result: tuple[str, str]):
+            title, note = result
+            files = "\n".join(finished)
             box = QMessageBox(self)
-            box.setWindowTitle("書き出しが完了しました")
-            box.setText(path)
+            box.setWindowTitle(title)
+            box.setText(title)
+            box.setInformativeText(f"{note}\n\n書き出し済み:\n{files}" if note else files)
             reveal = box.addButton("フォルダを開く", QMessageBox.AcceptRole)
             box.addButton("閉じる", QMessageBox.RejectRole)
             box.exec()
             if box.clickedButton() is reveal:
-                reveal_in_file_manager(path)
+                reveal_in_file_manager(finished[0])
 
-        self._run(job, f"MP4 を書き出しています（{quality.title}）…", done)
+        self._run(job, "MP4 を書き出しています…", done)
 
     # ---------------------------------------------------------------- helpers
 
@@ -1028,6 +1173,13 @@ class MainWindow(QMainWindow):
             w.wait(3000)
         self.engine.close()
         super().closeEvent(e)
+
+
+def same_file(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
 def reveal_in_file_manager(path: str) -> None:

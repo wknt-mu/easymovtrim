@@ -2,7 +2,8 @@ import Foundation
 import AVFoundation
 
 /// Command-line export (no GUI), useful for batch work and testing:
-///   EasyMovTrim --export <input> <output.mp4> [--in 1.5] [--out 9.0] [--quality light|high]
+///   EasyMovTrim --export <input> <output.mp4> [--in 0:01.5] [--out 1:09] [--quality light|high|both]
+///               [--light-suffix _light]
 ///               [--fadein 1.0] [--fadeout 2.0] [--volume -6] [--plugin "AUDelay"]
 ///   EasyMovTrim --list-plugins
 enum Headless {
@@ -29,7 +30,14 @@ enum Headless {
         }
         let input = URL(fileURLWithPath: args[i + 1])
         let output = URL(fileURLWithPath: args[i + 2])
-        let quality: ExportQuality = value(args, "--quality") == "light" ? .light : .high
+        let mode = ExportMode(rawValue: value(args, "--quality") ?? "high") ?? .high
+        let suffix = value(args, "--light-suffix") ?? ExportPlan.defaultLightSuffix
+        if mode == .both && ExportPlan.sanitize(suffix).isEmpty { fail("--light-suffix must not be empty") }
+        func time(_ key: String) -> Double? {
+            guard let text = value(args, key) else { return nil }
+            guard let t = TimeFormat.parse(text) else { fail("invalid time for \(key): \(text)") }
+            return t
+        }
 
         Task {
             do {
@@ -39,8 +47,9 @@ enum Headless {
                 if prepared.converted { FileHandle.standardError.write("\nconverted via ffmpeg\n".data(using: .utf8)!) }
                 let asset = AVURLAsset(url: prepared.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
                 let duration = try await asset.load(.duration).seconds
-                let start = Double(value(args, "--in") ?? "") ?? 0
-                let end = Double(value(args, "--out") ?? "") ?? duration
+                let start = time("--in") ?? 0
+                let end = min(time("--out") ?? duration, duration)
+                guard end > start else { fail("--out must be after --in") }
 
                 let params = AudioParams()
                 let chain = EffectChain()
@@ -69,11 +78,15 @@ enum Headless {
                 let range = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 60_000),
                                         end: CMTime(seconds: end, preferredTimescale: 60_000))
                 let began = Date()
-                try await VideoExporter().export(asset: asset, timeRange: range, quality: quality,
-                                                 audioParams: params, chain: chain, to: output) { p in
-                    FileHandle.standardError.write(String(format: "\rexport %3.0f%%", p * 100).data(using: .utf8)!)
-                }
-                print(String(format: "\ndone: %@ (%.1fs)", output.path, Date().timeIntervalSince(began)))
+                try await VideoExporter().run(
+                    ExportPlan.jobs(mode: mode, url: output, lightSuffix: suffix),
+                    asset: asset, timeRange: range, audioParams: params, chain: chain,
+                    progress: { _, p in
+                        FileHandle.standardError.write(String(format: "\rexport %3.0f%%", p * 100).data(using: .utf8)!)
+                    },
+                    finished: { job in
+                        print(String(format: "\ndone (%@): %@ (%.1fs)", job.quality.rawValue, job.url.path, Date().timeIntervalSince(began)))
+                    })
                 MediaImporter.cleanupTemp()
                 exit(0)
             } catch {
